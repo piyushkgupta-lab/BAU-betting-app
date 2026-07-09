@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Matchday Pool — World Cup Betting Pool</title>
+<meta name="description" content="A private World Cup betting pool for friends — place bets in INR against odds, track a live leaderboard, and settle up.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/styles.css">
+</head>
+<body>
+<div class="app">
+
+  <header class="hero">
+    <div class="hero-top">
+      <div class="brand">
+        <div class="brand-eyebrow">Friends pool · Est. this World Cup</div>
+        <div class="brand-title" id="poolName">Matchday <span>Pool</span></div>
+      </div>
+      <div class="hero-status">
+        <div><span class="dot-live"></span>FIFA World Cup 2026</div>
+        <div id="poolSubtitle">Loading…</div>
+      </div>
+    </div>
+    <div class="scoreboard-strip" id="scoreboardStrip"></div>
+  </header>
+
+  <nav class="tabbar">
+    <button class="tab active" data-view="dashboard">Dashboard</button>
+    <button class="tab" data-view="matches">Matches</button>
+    <button class="tab" data-view="mybets">My Bets</button>
+    <button class="tab" data-view="settle">Settle Up</button>
+    <button class="tab" data-view="admin">Admin</button>
+  </nav>
+
+  <main>
+    <div class="who-bar" id="whoBar"></div>
+
+    <section class="view active" id="view-dashboard"></section>
+    <section class="view" id="view-matches"></section>
+    <section class="view" id="view-mybets"></section>
+    <section class="view" id="view-settle"></section>
+    <section class="view" id="view-admin"></section>
+  </main>
+
+  <footer>Built for a private group of friends · odds entered manually by your admin · not a licensed betting operator</footer>
+  <div class="toast" id="toast"></div>
+</div>
+
+<!-- Firebase (compat build — no bundler required) -->
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+
+<!-- Your Firebase project config — see firebase-config.sample.js -->
+<script src="firebase-config.js" onerror="console.warn('firebase-config.js not found yet — see README.md')"></script>
+
+<script src="assets/app.js"></script>
+</body>
+</html>
