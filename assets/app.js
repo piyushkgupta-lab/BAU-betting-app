@@ -1,9 +1,11 @@
 /* ==========================================================================
    Matchday Pool — app logic
+   Parimutuel (pool) betting: everyone's stakes on a match form one pot.
+   After a result, the pot (minus optional rake) splits among winners in
+   proportion to their stake. Nobody — including the organizer — can ever
+   be on the hook for more than what's actually in the pot.
    No build step. Firebase compat SDK + vanilla JS.
    ========================================================================== */
-
-const OUTCOME_LABEL = { A: null, draw: 'Draw', B: null }; // A/B filled per-match with team names
 
 let db, auth, uid;
 let participants = [];
@@ -18,6 +20,7 @@ const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
 
 const fmtINR = (n) => new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR', maximumFractionDigits: 0 }).format(Math.round(n || 0));
 const fmtNum = (n) => new Intl.NumberFormat('en-IN').format(n);
+const fmtMult = (n) => `×${Number(n).toFixed(2)}`;
 
 function getMe() {
   return localStorage.getItem('wcpool_me') || '';
@@ -187,6 +190,39 @@ function escapeHtml(s) {
 }
 
 // --------------------------------------------------------------------------
+// Parimutuel pool math
+// --------------------------------------------------------------------------
+// Everyone's stakes on a match form one pot, split three ways by outcome.
+// After a result is locked in, the pot (minus optional rake) is divided
+// among winners in proportion to their stake. If nobody backed the winning
+// outcome, everybody is refunded in full (there's no pot to redistribute).
+
+function poolTotals(matchId) {
+  const t = { A: 0, draw: 0, B: 0, total: 0, countA: 0, countDraw: 0, countB: 0 };
+  bets.filter((b) => b.matchId === matchId).forEach((b) => {
+    const key = b.pick;
+    t[key] += Number(b.stakeINR || 0);
+    t['count' + (key === 'A' ? 'A' : key === 'B' ? 'B' : 'Draw')] += 1;
+    t.total += Number(b.stakeINR || 0);
+  });
+  return t;
+}
+
+function rakePercent() {
+  return Number(poolConfig?.rakePercent || 0);
+}
+
+// Multiplier a ₹1 stake on `outcomeKey` would currently return if the pool
+// closed right now. Returns null if nobody has backed that outcome yet.
+function currentMultiplier(matchId, outcomeKey) {
+  const t = poolTotals(matchId);
+  const backed = t[outcomeKey];
+  if (!backed) return null;
+  const distributable = t.total * (1 - rakePercent() / 100);
+  return distributable / backed;
+}
+
+// --------------------------------------------------------------------------
 // Dashboard
 // --------------------------------------------------------------------------
 function renderDashboard() {
@@ -197,7 +233,7 @@ function renderDashboard() {
 
   el.innerHTML = `
     <div class="section-head"><h2>Up next</h2><span class="hint"><a href="#" data-goto="matches">See all matches →</a></span></div>
-    ${upcoming.length ? upcoming.map(matchCardHTML).join('') : emptyHTML('No matches added yet', 'Ask whoever\'s admin to add World Cup fixtures and odds in the Admin tab.')}
+    ${upcoming.length ? upcoming.map(matchCardHTML).join('') : emptyHTML('No matches added yet', 'Ask whoever\'s admin to add World Cup fixtures in the Admin tab.')}
 
     <div class="section-head"><h2>Leaderboard</h2><span class="hint"><a href="#" data-goto="settle">Full settle-up →</a></span></div>
     ${board.length ? `<table class="settle-table"><thead><tr><th>Player</th><th>Net</th></tr></thead><tbody>
@@ -236,15 +272,25 @@ function kickoffLabel(iso) {
   return d.toLocaleString('en-IN', { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 }
 
+function refOddsLine(m) {
+  if (!m.refOddsA && !m.refOddsDraw && !m.refOddsB) return '';
+  const parts = [];
+  if (m.refOddsA) parts.push(`${escapeHtml(m.teamA)} ${Number(m.refOddsA).toFixed(2)}`);
+  if (m.refOddsDraw) parts.push(`Draw ${Number(m.refOddsDraw).toFixed(2)}`);
+  if (m.refOddsB) parts.push(`${escapeHtml(m.teamB)} ${Number(m.refOddsB).toFixed(2)}`);
+  return `<div class="small-note" style="text-align:center;margin-top:6px">Market reference (info only): ${parts.join(' · ')}</div>`;
+}
+
 function matchCardHTML(m) {
   const myBet = bets.find((b) => b.matchId === m.id && b.participantId === getMe());
   const statusClass = m.status === 'completed' ? 'status-completed' : m.status === 'locked' ? 'status-locked' : 'status-upcoming';
   const statusText = m.status === 'completed' ? 'Full time' : m.status === 'locked' ? 'Locked' : 'Upcoming';
+  const totals = poolTotals(m.id);
 
   const outcomes = [
-    { key: 'A', label: m.teamA, odds: m.oddsA },
-    { key: 'draw', label: 'Draw', odds: m.oddsDraw },
-    { key: 'B', label: m.teamB, odds: m.oddsB },
+    { key: 'A', label: m.teamA },
+    { key: 'draw', label: 'Draw' },
+    { key: 'B', label: m.teamB },
   ];
 
   const canBet = m.status === 'upcoming';
@@ -258,9 +304,13 @@ function matchCardHTML(m) {
       cls += ' selected';
     }
     const disabled = !canBet ? 'disabled' : '';
+    const backed = totals[o.key];
+    const mult = currentMultiplier(m.id, o.key);
+    const multText = mult ? fmtMult(mult) : (backed === 0 ? 'be 1st' : '—');
     return `<button type="button" class="${cls}" data-match="${m.id}" data-pick="${o.key}" ${disabled}>
       <span class="k">${escapeHtml(o.label)}</span>
-      <span class="v">${o.odds ? Number(o.odds).toFixed(2) : '—'}</span>
+      <span class="v">${multText}</span>
+      <span class="k" style="margin-top:2px">${backed ? fmtINR(backed) + ' backed' : 'no bets yet'}</span>
     </button>`;
   }).join('');
 
@@ -279,7 +329,7 @@ function matchCardHTML(m) {
     </div>` : '';
 
   const myBetNote = myBet
-    ? `<p class="small-note" style="margin-top:8px">You backed <b>${escapeHtml(myBet.pickLabel)}</b> with ${fmtINR(myBet.stakeINR)} at ${Number(myBet.oddsAtBet).toFixed(2)} → <span class="chip chip-${myBet.status}">${myBet.status}</span></p>`
+    ? `<p class="small-note" style="margin-top:8px">You backed <b>${escapeHtml(myBet.pickLabel)}</b> with ${fmtINR(myBet.stakeINR)} → <span class="chip chip-${myBet.status === 'refunded' ? 'pending' : myBet.status}">${myBet.status}</span>${myBet.status !== 'pending' ? ` · ${fmtINR(myBet.payout || 0)} back` : ''}</p>`
     : '';
 
   return `
@@ -294,8 +344,9 @@ function matchCardHTML(m) {
           <span class="vs">vs</span>
           <span class="team-name">${escapeHtml(m.teamB)}</span>
         </div>
-        <div class="kickoff-line">${kickoffLabel(m.kickoff)}</div>
+        <div class="kickoff-line">${kickoffLabel(m.kickoff)}${totals.total ? ` · pool ${fmtINR(totals.total)}` : ''}</div>
         <div class="odds-row">${oddsRow}</div>
+        ${refOddsLine(m)}
         ${betForm}
         ${myBetNote}
       </div>
@@ -305,7 +356,7 @@ function matchCardHTML(m) {
 function renderMatches() {
   const el = $('#view-matches');
   if (!matches.length) {
-    el.innerHTML = emptyHTML('No matches yet', 'Go to the Admin tab to add World Cup fixtures with odds.');
+    el.innerHTML = emptyHTML('No matches yet', 'Go to the Admin tab to add World Cup fixtures.');
     return;
   }
   const upcoming = matches.filter((m) => m.status === 'upcoming');
@@ -313,6 +364,7 @@ function renderMatches() {
   const completed = matches.filter((m) => m.status === 'completed').slice().reverse();
 
   el.innerHTML = `
+    <div class="banner banner-info">This pool is <b>pot-based</b>: everyone's stakes on a match go into one pot. When the result lands, the pot splits among winners in proportion to their stake — so payouts always come from what's actually in the pot.</div>
     ${!getMe() ? `<div class="banner banner-warn">Pick your name above before placing bets.</div>` : ''}
     ${upcoming.length ? `<div class="section-head"><h2>Open for betting</h2></div>${upcoming.map(matchCardHTML).join('')}` : ''}
     ${locked.length ? `<div class="section-head"><h2>Locked</h2><span class="hint">Kickoff reached — betting closed</span></div>${locked.map(matchCardHTML).join('')}` : ''}
@@ -340,13 +392,21 @@ function wireMatchCardEvents(root) {
       form.style.display = 'block';
       form.dataset.pick = pick;
       const m = matches.find((x) => x.id === matchId);
-      const odds = pick === 'A' ? m.oddsA : pick === 'B' ? m.oddsB : m.oddsDraw;
+      const pickLabel = pick === 'A' ? m.teamA : pick === 'B' ? m.teamB : 'Draw';
       const stakeInput = document.getElementById(`stake-${matchId}`);
       const updatePotential = () => {
         const stake = Number(stakeInput.value || 0);
-        const potential = stake * Number(odds || 0);
-        document.getElementById(`potential-${matchId}`).textContent =
-          stake > 0 ? `Returns ${fmtINR(potential)} if correct (profit ${fmtINR(potential - stake)}) at odds ${Number(odds).toFixed(2)}.` : `Odds: ${Number(odds).toFixed(2)}`;
+        const mult = currentMultiplier(matchId, pick);
+        const note = document.getElementById(`potential-${matchId}`);
+        if (!stake) {
+          note.textContent = mult ? `Current pool multiplier for ${pickLabel}: ${fmtMult(mult)} — this moves as more bets come in.` : `No one's backed ${pickLabel} yet — if you're first, you set the early multiplier.`;
+          return;
+        }
+        if (mult) {
+          note.textContent = `At today's pool split, roughly ${fmtINR(stake * mult)} back if ${pickLabel} wins. This is a live estimate — it shifts as more people bet, including you.`;
+        } else {
+          note.textContent = `You'd be first to back ${pickLabel} — your payout depends on how much others stake on every outcome before the pool locks.`;
+        }
       };
       stakeInput.addEventListener('input', updatePotential);
       updatePotential();
@@ -374,7 +434,6 @@ function placeBet(matchId, pick, stake) {
   if (!me || !m) { toast('Something went wrong — refresh and try again'); return; }
   if (m.status !== 'upcoming') { toast('Betting is closed for this match'); return; }
 
-  const odds = pick === 'A' ? m.oddsA : pick === 'B' ? m.oddsB : m.oddsDraw;
   const pickLabel = pick === 'A' ? m.teamA : pick === 'B' ? m.teamB : 'Draw';
 
   db.collection('bets').add({
@@ -385,9 +444,8 @@ function placeBet(matchId, pick, stake) {
     pick,
     pickLabel,
     stakeINR: stake,
-    oddsAtBet: Number(odds),
-    potentialReturn: Math.round(stake * Number(odds)),
     status: 'pending',
+    payout: null,
     createdAt: firebase.firestore.FieldValue.serverTimestamp(),
   }).then(() => {
     toast(`Bet placed: ${fmtINR(stake)} on ${pickLabel}`);
@@ -399,16 +457,21 @@ function placeBet(matchId, pick, stake) {
 // --------------------------------------------------------------------------
 function ticketHTML(b) {
   const chipClass = b.status === 'won' ? 'chip-won' : b.status === 'lost' ? 'chip-lost' : 'chip-pending';
+  const resultLine = b.status === 'pending'
+    ? `Pool multiplier right now: ${(() => { const m = currentMultiplier(b.matchId, b.pick); return m ? fmtMult(m) : '—'; })()}`
+    : b.status === 'won' ? `Won — ${fmtINR(b.payout)} back`
+    : b.status === 'refunded' ? `Refunded — ${fmtINR(b.payout)} back`
+    : `Lost — ₹0 back`;
   return `
     <div class="ticket">
       <div class="ticket-main">
         <div class="ticket-row1"><span class="ticket-who">${escapeHtml(b.matchLabel)}</span><span class="ticket-when">${b.createdAt?.toDate ? b.createdAt.toDate().toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }) : ''}</span></div>
-        <div class="ticket-match">Backed <b>${escapeHtml(b.pickLabel)}</b> @ ${Number(b.oddsAtBet).toFixed(2)}</div>
-        <div class="ticket-meta"><span>Stake <b>${fmtINR(b.stakeINR)}</b></span><span>Returns <b>${fmtINR(b.potentialReturn)}</b></span></div>
+        <div class="ticket-match">Backed <b>${escapeHtml(b.pickLabel)}</b></div>
+        <div class="ticket-meta"><span>Stake <b>${fmtINR(b.stakeINR)}</b></span><span>${resultLine}</span></div>
         <div class="ticket-result"><span class="chip ${chipClass}">${b.status}</span></div>
       </div>
       <div class="ticket-stub">
-        <span class="amt">${fmtINR(b.stakeINR).replace('₹', '₹')}</span>
+        <span class="amt">${fmtINR(b.stakeINR)}</span>
         <span class="lbl">Stake</span>
       </div>
     </div>`;
@@ -422,9 +485,8 @@ function renderMyBets() {
   if (!mine.length) { el.innerHTML = emptyHTML('No bets yet', 'Go to Matches and back a result to see your slips here.'); return; }
 
   const staked = mine.reduce((s, b) => s + Number(b.stakeINR), 0);
-  const returned = mine.filter((b) => b.status === 'won').reduce((s, b) => s + Number(b.potentialReturn), 0);
-  const settledLoss = mine.filter((b) => b.status === 'lost').reduce((s, b) => s + Number(b.stakeINR), 0);
-  const net = returned - (mine.filter(b=>b.status!=='pending').reduce((s,b)=>s+Number(b.stakeINR),0));
+  const settled = mine.filter((b) => b.status !== 'pending');
+  const net = settled.reduce((s, b) => s + (Number(b.payout || 0) - Number(b.stakeINR)), 0);
 
   el.innerHTML = `
     <div class="section-head"><h2>My bets</h2><span class="hint">${mine.length} slips · ${fmtINR(staked)} staked</span></div>
@@ -445,7 +507,7 @@ function settlementRows() {
     if (!byPerson[b.participantId]) byPerson[b.participantId] = { name: b.participantName, staked: 0, returned: 0, pending: 0 };
     if (b.status === 'pending') { byPerson[b.participantId].pending += Number(b.stakeINR); return; }
     byPerson[b.participantId].staked += Number(b.stakeINR);
-    if (b.status === 'won') byPerson[b.participantId].returned += Number(b.potentialReturn);
+    byPerson[b.participantId].returned += Number(b.payout || 0);
   });
   return Object.values(byPerson).map((r) => ({ ...r, net: r.returned - r.staked }));
 }
@@ -477,10 +539,14 @@ function renderSettle() {
 
   el.innerHTML = `
     <div class="section-head"><h2>Settle up</h2><span class="hint">Based on completed matches only</span></div>
-    <div class="banner banner-info">This pool works like a <b>banker model</b>: one of you (the organizer) collects stakes as bets are placed and pays out winners after each result. This table is that ledger — not an automatic money transfer.</div>
+    <div class="banner banner-info">
+      Pot-based settlement: for each match, every stake goes into one pot${rakePercent() ? ` (minus a ${rakePercent()}% rake)` : ''}
+      and winners split it in proportion to their stake. One person (the organizer) still needs to physically collect and pay out —
+      this table is that ledger, not an automatic transfer. If nobody backed the winning outcome on a match, everyone on it gets a full refund.
+    </div>
     ${table}
     ${anySettled ? `<div class="section-head"><h2>Who pays whom</h2></div><div class="settle-plan">${plan || emptyHTML('All settled', 'Nobody currently owes anybody.')}</div>
-    <p class="small-note" style="margin-top:10px">Organizer's net position: <b>${orgPosition >= 0 ? '+' : ''}${fmtINR(orgPosition)}</b> ${orgPosition >= 0 ? '(keeps this much — the bookmaker margin)' : '(covers this much of a shortfall)'}.</p>` : ''}
+    ${rakePercent() ? `<p class="small-note" style="margin-top:10px">Organizer's net position: <b>${orgPosition >= 0 ? '+' : ''}${fmtINR(orgPosition)}</b> (from the ${rakePercent()}% rake, plus/minus rounding).</p>` : `<p class="small-note" style="margin-top:10px">Organizer's net position: <b>${orgPosition >= 0 ? '+' : ''}${fmtINR(orgPosition)}</b> (rounding only — pot-based payouts always net to zero otherwise).</p>`}` : ''}
   `;
 }
 
@@ -494,7 +560,7 @@ function renderAdmin() {
     el.innerHTML = `
       <div class="section-head"><h2>First-time setup</h2></div>
       <div class="card">
-        <p class="small-note">Nobody has set up this pool yet. Choose a name for the pool and an admin PIN — anyone with the PIN can add matches, update odds, and enter results.</p>
+        <p class="small-note">Nobody has set up this pool yet. Choose a name for the pool and an admin PIN — anyone with the PIN can add matches and enter results.</p>
         <div class="field"><label>Pool name</label><input type="text" id="setupPoolName" placeholder="e.g. Sunday Night Betting Club"></div>
         <div class="field"><label>Admin PIN (share only with people you trust to enter results)</label><input type="password" id="setupPin" placeholder="4+ digits or a word"></div>
         <button class="btn btn-primary" id="setupSaveBtn">Create pool</button>
@@ -503,7 +569,7 @@ function renderAdmin() {
       const poolName = $('#setupPoolName').value.trim() || 'World Cup Pool';
       const pin = $('#setupPin').value.trim();
       if (!pin) { toast('Set a PIN first'); return; }
-      db.collection('config').doc('settings').set({ poolName, adminPin: pin }).then(() => {
+      db.collection('config').doc('settings').set({ poolName, adminPin: pin, rakePercent: 0 }).then(() => {
         adminUnlocked = true;
         sessionStorage.setItem('wcpool_admin_unlocked', '1');
         toast('Pool created!');
@@ -516,7 +582,7 @@ function renderAdmin() {
     el.innerHTML = `
       <div class="section-head"><h2>Admin</h2></div>
       <div class="card">
-        <p class="small-note">Enter the pool's admin PIN to manage matches, odds and results.</p>
+        <p class="small-note">Enter the pool's admin PIN to manage matches and results.</p>
         <div class="field"><label>Admin PIN</label><input type="password" id="pinInput"></div>
         <button class="btn btn-primary" id="pinSubmit">Unlock</button>
       </div>`;
@@ -543,12 +609,12 @@ function renderAdmin() {
         <div class="field"><label>Stage</label><input type="text" id="mStage" placeholder="e.g. Quarter-final"></div>
         <div class="field"><label>Kickoff</label><input type="datetime-local" id="mKickoff"></div>
       </div>
+      <p class="helptext">Payouts come entirely from what your group stakes on this match — no odds needed to add it. You can optionally add reference odds below, shown to bettors as context only (never used to calculate payouts).</p>
       <div class="form-row" style="grid-template-columns:1fr 1fr 1fr">
-        <div class="field"><label>Odds: A win</label><input type="number" step="0.01" min="1" id="mOddsA" placeholder="2.10"></div>
-        <div class="field"><label>Odds: Draw</label><input type="number" step="0.01" min="1" id="mOddsDraw" placeholder="3.40"></div>
-        <div class="field"><label>Odds: B win</label><input type="number" step="0.01" min="1" id="mOddsB" placeholder="3.20"></div>
+        <div class="field"><label>Reference: A win <span class="small-note">(optional)</span></label><input type="number" step="0.01" min="1" id="mRefA" placeholder="1.57"></div>
+        <div class="field"><label>Reference: Draw <span class="small-note">(optional)</span></label><input type="number" step="0.01" min="1" id="mRefDraw" placeholder="3.80"></div>
+        <div class="field"><label>Reference: B win <span class="small-note">(optional)</span></label><input type="number" step="0.01" min="1" id="mRefB" placeholder="6.00"></div>
       </div>
-      <p class="helptext">Use decimal odds from any bookmaker/exchange you check (e.g. Bet365, Betfair, Google's "X to win" panel). Odds are a snapshot — update them any time before kickoff; bets already placed keep the odds they were placed at.</p>
       <button class="btn btn-primary" id="addMatchBtn">Add match</button>
     </div>
 
@@ -571,6 +637,13 @@ function renderAdmin() {
       <div class="field"><label>Pool name</label><input type="text" id="poolNameInput" value="${escapeHtml(poolConfig.poolName || '')}"></div>
       <button class="btn btn-ghost" id="savePoolName">Save name</button>
       <div class="divider"></div>
+      <div class="field">
+        <label>Rake % (optional)</label>
+        <input type="number" min="0" max="20" step="1" id="rakeInput" value="${poolConfig.rakePercent || 0}">
+        <p class="helptext">Percentage taken off the top of each pot before winners are paid — e.g. to cover UPI fees or a small organizer margin. Most friend pools leave this at 0, so every rupee staked comes back out to winners.</p>
+      </div>
+      <button class="btn btn-ghost" id="saveRake">Save rake</button>
+      <div class="divider"></div>
       <button class="btn btn-ghost btn-small" id="lockOutAdmin">Lock admin for this browser</button>
     </div>
   `;
@@ -579,20 +652,20 @@ function renderAdmin() {
 }
 
 function adminMatchCardHTML(m) {
-  const betCount = bets.filter((b) => b.matchId === m.id).length;
+  const totals = poolTotals(m.id);
   return `
     <div class="card match-card">
       <div class="match-top"><span class="stage">${escapeHtml(stageLabel(m))}</span><span class="status-pill status-${m.status}">${m.status}</span></div>
       <div class="match-body">
         <div class="teams-row"><span class="team-name">${escapeHtml(m.teamA)}</span><span class="vs">vs</span><span class="team-name">${escapeHtml(m.teamB)}</span></div>
-        <div class="kickoff-line">${kickoffLabel(m.kickoff)} · ${betCount} bet${betCount === 1 ? '' : 's'} placed</div>
-        <div class="form-row" style="grid-template-columns:1fr 1fr 1fr;margin-top:10px">
-          <div class="field" style="margin-bottom:0"><label>A win</label><input type="number" step="0.01" value="${m.oddsA ?? ''}" data-odds="A" data-match="${m.id}"></div>
-          <div class="field" style="margin-bottom:0"><label>Draw</label><input type="number" step="0.01" value="${m.oddsDraw ?? ''}" data-odds="draw" data-match="${m.id}"></div>
-          <div class="field" style="margin-bottom:0"><label>B win</label><input type="number" step="0.01" value="${m.oddsB ?? ''}" data-odds="B" data-match="${m.id}"></div>
+        <div class="kickoff-line">${kickoffLabel(m.kickoff)}</div>
+        <div class="odds-row" style="margin-top:10px">
+          <div class="odds-btn" style="cursor:default"><span class="k">${escapeHtml(m.teamA)}</span><span class="v" style="font-size:14px">${fmtINR(totals.A)}</span><span class="k">${totals.countA} bet${totals.countA===1?'':'s'}</span></div>
+          <div class="odds-btn" style="cursor:default"><span class="k">Draw</span><span class="v" style="font-size:14px">${fmtINR(totals.draw)}</span><span class="k">${totals.countDraw} bet${totals.countDraw===1?'':'s'}</span></div>
+          <div class="odds-btn" style="cursor:default"><span class="k">${escapeHtml(m.teamB)}</span><span class="v" style="font-size:14px">${fmtINR(totals.B)}</span><span class="k">${totals.countB} bet${totals.countB===1?'':'s'}</span></div>
         </div>
+        <p class="small-note" style="margin-top:6px">Total pool: <b>${fmtINR(totals.total)}</b></p>
         <div class="match-actions">
-          <button class="btn btn-ghost btn-small" data-save-odds="${m.id}">Save odds</button>
           ${m.status === 'upcoming' ? `<button class="btn btn-ghost btn-small" data-lock="${m.id}">Lock betting</button>` : ''}
           ${m.status === 'locked' ? `<button class="btn btn-ghost btn-small" data-reopen="${m.id}">Reopen betting</button>` : ''}
           ${m.status !== 'completed' ? `
@@ -612,26 +685,20 @@ function wireAdminEvents(root) {
     const teamB = $('#mTeamB').value.trim();
     const stage = $('#mStage').value.trim();
     const kickoff = $('#mKickoff').value;
-    const oddsA = Number($('#mOddsA').value);
-    const oddsDraw = Number($('#mOddsDraw').value);
-    const oddsB = Number($('#mOddsB').value);
+    const refOddsA = Number($('#mRefA').value) || null;
+    const refOddsDraw = Number($('#mRefDraw').value) || null;
+    const refOddsB = Number($('#mRefB').value) || null;
     if (!teamA || !teamB) { toast('Enter both team names'); return; }
-    if (!oddsA || !oddsDraw || !oddsB) { toast('Enter all three odds'); return; }
     db.collection('matches').add({
       teamA, teamB, stage, kickoff: kickoff ? new Date(kickoff).toISOString() : null,
-      oddsA, oddsDraw, oddsB, status: 'upcoming', result: null,
+      refOddsA, refOddsDraw, refOddsB,
+      status: 'upcoming', result: null,
       createdAt: firebase.firestore.FieldValue.serverTimestamp(),
-    }).then(() => { toast('Match added'); $('#mTeamA').value = ''; $('#mTeamB').value = ''; $('#mStage').value = ''; $('#mOddsA').value = ''; $('#mOddsDraw').value = ''; $('#mOddsB').value = ''; });
+    }).then(() => {
+      toast('Match added');
+      ['#mTeamA', '#mTeamB', '#mStage', '#mRefA', '#mRefDraw', '#mRefB'].forEach((s) => { const i = $(s); if (i) i.value = ''; });
+    });
   });
-
-  $$('[data-save-odds]', root).forEach((btn) => btn.addEventListener('click', () => {
-    const matchId = btn.dataset.saveOdds;
-    const a = Number(document.querySelector(`[data-odds="A"][data-match="${matchId}"]`).value);
-    const draw = Number(document.querySelector(`[data-odds="draw"][data-match="${matchId}"]`).value);
-    const b = Number(document.querySelector(`[data-odds="B"][data-match="${matchId}"]`).value);
-    if (!a || !draw || !b) { toast('All three odds are required'); return; }
-    db.collection('matches').doc(matchId).update({ oddsA: a, oddsDraw: draw, oddsB: b }).then(() => toast('Odds updated'));
-  }));
 
   $$('[data-lock]', root).forEach((btn) => btn.addEventListener('click', () => db.collection('matches').doc(btn.dataset.lock).update({ status: 'locked' }).then(() => toast('Betting locked'))));
   $$('[data-reopen]', root).forEach((btn) => btn.addEventListener('click', () => db.collection('matches').doc(btn.dataset.reopen).update({ status: 'upcoming' }).then(() => toast('Betting reopened'))));
@@ -639,13 +706,18 @@ function wireAdminEvents(root) {
   $$('[data-result]', root).forEach((btn) => btn.addEventListener('click', () => {
     const matchId = btn.dataset.result;
     const result = btn.dataset.r;
-    if (!confirm('Lock in this result? Bets will be settled and payouts calculated.')) return;
+    const t = poolTotals(matchId);
+    const winnerBacked = t[result];
+    const msg = winnerBacked
+      ? `Lock in this result? The ${fmtINR(t.total)} pool will split among everyone who backed this outcome.`
+      : `Lock in this result? Nobody backed this outcome, so everyone on this match will be refunded in full.`;
+    if (!confirm(msg)) return;
     settleMatch(matchId, result);
   }));
 
   $$('[data-reopen-result]', root).forEach((btn) => btn.addEventListener('click', () => {
     const matchId = btn.dataset.reopenResult;
-    if (!confirm('Undo this result? All bets on this match go back to pending.')) return;
+    if (!confirm('Undo this result? All bets on this match go back to pending and payouts are cleared.')) return;
     reopenMatch(matchId);
   }));
 
@@ -669,6 +741,11 @@ function wireAdminEvents(root) {
     db.collection('config').doc('settings').update({ poolName: $('#poolNameInput').value.trim() }).then(() => toast('Saved'));
   });
 
+  $('#saveRake')?.addEventListener('click', () => {
+    const v = Math.max(0, Math.min(20, Number($('#rakeInput').value) || 0));
+    db.collection('config').doc('settings').update({ rakePercent: v }).then(() => toast('Rake updated'));
+  });
+
   $('#lockOutAdmin')?.addEventListener('click', () => {
     sessionStorage.removeItem('wcpool_admin_unlocked');
     adminUnlocked = false;
@@ -677,19 +754,31 @@ function wireAdminEvents(root) {
 }
 
 function settleMatch(matchId, result) {
-  const batch = db.batch();
-  const matchRef = db.collection('matches').doc(matchId);
-  batch.update(matchRef, { status: 'completed', result });
-
   db.collection('bets').where('matchId', '==', matchId).get().then((snap) => {
-    const innerBatch = db.batch();
-    snap.docs.forEach((docSnap) => {
-      const b = docSnap.data();
-      const status = b.pick === result ? 'won' : 'lost';
-      innerBatch.update(docSnap.ref, { status });
+    const betsForMatch = snap.docs.map((d) => ({ ref: d.ref, ...d.data() }));
+    const totals = { A: 0, draw: 0, B: 0, total: 0 };
+    betsForMatch.forEach((b) => { totals[b.pick] += Number(b.stakeINR || 0); totals.total += Number(b.stakeINR || 0); });
+
+    const winnerBacked = totals[result];
+    const rake = rakePercent();
+    const distributable = totals.total * (1 - rake / 100);
+    const multiplier = winnerBacked ? distributable / winnerBacked : 0;
+
+    const batch = db.batch();
+    batch.update(db.collection('matches').doc(matchId), { status: 'completed', result });
+
+    betsForMatch.forEach((b) => {
+      if (!winnerBacked) {
+        batch.update(b.ref, { status: 'refunded', payout: Number(b.stakeINR) });
+      } else if (b.pick === result) {
+        batch.update(b.ref, { status: 'won', payout: Math.round(Number(b.stakeINR) * multiplier) });
+      } else {
+        batch.update(b.ref, { status: 'lost', payout: 0 });
+      }
     });
-    return innerBatch.commit();
-  }).then(() => batch.commit()).then(() => toast('Result saved and bets settled')).catch((e) => toast('Error: ' + e.message));
+
+    return batch.commit();
+  }).then(() => toast('Result saved — pool settled')).catch((e) => toast('Error: ' + e.message));
 }
 
 function reopenMatch(matchId) {
@@ -697,7 +786,7 @@ function reopenMatch(matchId) {
     return db.collection('bets').where('matchId', '==', matchId).get();
   }).then((snap) => {
     const batch = db.batch();
-    snap.docs.forEach((d) => batch.update(d.ref, { status: 'pending' }));
+    snap.docs.forEach((d) => batch.update(d.ref, { status: 'pending', payout: null }));
     return batch.commit();
   }).then(() => toast('Result undone')).catch((e) => toast('Error: ' + e.message));
 }
